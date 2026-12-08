@@ -63,6 +63,38 @@ try:
 except ImportError:  # Windows has no fcntl: the ledger lock degrades
     fcntl = None  # to a no-op there (single-process use is unaffected).
 
+
+def _bootstrap_venv():
+    """Re-exec under the sibling venv when run as __main__ with a
+    system python that lacks cryptography (2026-12-08: a video send
+    failed with ModuleNotFoundError this way). The ilink-client.py
+    launcher already does this hop; this covers a direct
+    `python3 ilink.py ...` invocation. Imported use (tests) is
+    untouched: only __main__ re-execs, and only once — the venv
+    python imports cryptography, so it never loops."""
+    if __name__ != "__main__":
+        return
+    try:
+        import cryptography  # noqa: F401
+        return
+    except ImportError:
+        pass
+    here = os.path.dirname(os.path.abspath(__file__))
+    venv_py = os.path.join(here, "venv", "bin", "python")
+    # Do NOT compare realpath(sys.executable) with realpath(venv_py):
+    # venv/bin/python symlinks to the base interpreter, so both
+    # resolve to the same binary even though only the venv invocation
+    # gets the venv site-packages. Guard against a loop with an env
+    # flag instead; if the venv also lacks cryptography, the original
+    # ImportError surfaces on the next encrypt attempt.
+    if (os.environ.get("ILINK_VENV_BOOTSTRAP") != "1"
+            and os.path.exists(venv_py)):
+        os.environ["ILINK_VENV_BOOTSTRAP"] = "1"
+        os.execv(venv_py, [venv_py, os.path.abspath(__file__)] + sys.argv[1:])
+
+
+_bootstrap_venv()
+
 BASE_URL = "https://ilinkai.weixin.qq.com"
 # Data directory (session token, contacts cache, downloaded media).
 # Override with the ILINK_DATA_DIR environment variable. Everything in here is
@@ -2335,25 +2367,64 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
         return 1
     if not key:
         client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
-    try:
-        up = _upload_media(to_user_id, data, media_type, token)
-        item = _media_item(path, up, media_type, playtime_ms)
-        t0 = time.time()
-        data_resp = _send_item_raw(to_user_id, context_token, item, token,
-                                   client_id=client_id)
-    except Exception as e:
-        _audit_send("media", to_user_id, client_id, "exception",
-                    error=type(e).__name__)
-        print(f"SEND_ERROR:{e}")
-        return 1
-    outcome = _classify_send_response(data_resp, require_message_id=True)
-    _audit_send("media", to_user_id, client_id,
-                "ok" if outcome == "ok" else "app_error",
-                elapsed_ms=int((time.time() - t0) * 1000))
-    if outcome == "token_expired":
-        return _report_token_status()
-    if outcome != "ok":
+    # Video fallback (2026-12-08): a 7 MB / 10 s H.264 video failed
+    # with HTTP 500 from the server on the video path, while text and
+    # image sends worked. The same file sent as FILE uses a different
+    # upload type and item shape, and the client still opens it as a
+    # playable file. Retry as file once, under the SAME client_id, so
+    # the server's client_id dedupe still covers the
+    # sent-but-unconfirmed window. Step labels (upload/send) are kept
+    # in the audit log and stderr: the previous failure was only
+    # recorded as an error type, which hid where the 500 came from.
+    data_resp = None
+    sent_as = media_type
+    last_error = None
+    last_failed_resp = None
+    attempts = [media_type] + ([4] if media_type == 5 else [])
+    for attempt_no, attempt_type in enumerate(attempts, start=1):
+        try:
+            try:
+                up = _upload_media(to_user_id, data, attempt_type, token)
+            except Exception as e:
+                raise RuntimeError(f"upload:{e}") from e
+            item = _media_item(path, up, attempt_type, playtime_ms)
+            t0 = time.time()
+            try:
+                data_resp = _send_item_raw(to_user_id, context_token, item,
+                                           token, client_id=client_id)
+            except Exception as e:
+                raise RuntimeError(f"send:{e}") from e
+        except Exception as e:
+            last_error = e
+            _audit_send("media", to_user_id, client_id, "exception",
+                        error=f"{type(e.__cause__).__name__ if e.__cause__ else type(e).__name__}:{e}",
+                        attempt=attempt_no)
+            if attempt_no < len(attempts):
+                print(f"WARNING: media type {attempt_type} failed ({e}); "
+                      f"falling back to file", file=sys.stderr, flush=True)
+                continue
+            print(f"SEND_ERROR:{e.__cause__ if e.__cause__ else e}")
+            return 1
+        outcome = _classify_send_response(data_resp, require_message_id=True)
+        _audit_send("media", to_user_id, client_id,
+                    "ok" if outcome == "ok" else "app_error",
+                    elapsed_ms=int((time.time() - t0) * 1000),
+                    attempt=attempt_no)
+        if outcome == "token_expired":
+            return _report_token_status()
+        if outcome == "ok":
+            sent_as = attempt_type
+            break
+        last_failed_resp = data_resp
+        if attempt_no < len(attempts):
+            print(f"WARNING: media type {attempt_type} rejected "
+                  f"({str(data_resp)[:200]}); falling back to file",
+                  file=sys.stderr, flush=True)
+            continue
         print(f"SEND_FAILED:{str(data_resp)[:200]}")
+        return 1
+    if data_resp is None:
+        print(f"SEND_ERROR:{last_error}")
         return 1
     if key:
         try:
@@ -2371,7 +2442,7 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
         # Confirmed success: the media message is quotable from now on.
         _quote_cache_upsert({str(data_resp["message_id"]): {
             "text": os.path.basename(path),
-            "kind": ITEM_TYPE_NAMES.get(media_type, "file"),
+            "kind": ITEM_TYPE_NAMES.get(sent_as, "file"),
             "from": "bot", "at": int(time.time()),
             "media_path": path}})
         _record_delivery_pending(str(data_resp["message_id"]), to_user_id,

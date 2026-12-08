@@ -54,6 +54,37 @@ The hook's long-poll, immediate typing indicator, burst merging,
 two-phase commit and idempotent send ledger are upstream behaviour
 and were left unchanged — they were already the fast path.
 
+## 4. Video sends: venv bootstrap fix + video-to-file fallback
+
+A 7 MB / 10 s H.264 video failed to send while text and images
+worked:
+
+- The launcher (`ilink-client.py`) decided whether to hop into the
+  venv by comparing `realpath(sys.executable)` with
+  `realpath(venv/bin/python)`. The venv python is a symlink to the
+  base interpreter, so both resolve to the same binary even though
+  only the venv invocation gets the venv site-packages. Direct
+  launches therefore ran under system python and failed with
+  `ModuleNotFoundError: cryptography`. Both the launcher and
+  `ilink.py`'s own bootstrap now decide by trying the import
+  instead, and re-exec into the venv when it is missing.
+- The server then returned HTTP 500 on the video path, and a later
+  7 MB upload timed out on read. `cmd_send_media` now retries a
+  failed video send once as FILE, under the same `client_id`, so
+  the server's client_id dedupe still covers the
+  sent-but-unconfirmed window, and the upload/send step of each
+  failure is recorded in the audit log and stderr instead of only
+  an error type name. A 480p ~1 MB re-encode of the same clip
+  then sent on the first attempt.
+- Large clips should be re-encoded small before sending: the
+  upload is a single POST of the whole ciphertext, so upload time
+  grows with file size and the 120s CDN timeout is the practical
+  limit on a flaky link.
+
+Covered by `bridge/tests/test_video_fallback.py` (mocked upload:
+video fails with HTTP 500, file fallback succeeds; a direct file
+send makes exactly one attempt).
+
 ## Verification
 
 ```bash
