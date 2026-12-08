@@ -7,6 +7,7 @@ Usage:
   ilink.py login <qrcode>      # poll until confirmed (up to 300s), save token
   ilink.py bind [seconds]      # one 10-min owner-binding window (first sender wins + welcome)
   ilink.py poll                # fetch new messages since cursor (JSON; two-phase: see commit)
+  ilink.py download-media <media_retry_id>  # retry a failed poll media download (full budget, prints saved path)
   ilink.py commit              # commit a poll round (commit block via stdin): cursor + seen ids
   ilink.py send <to> <ctx> <text> [--key <id>]  # send text reply (use - for stdin)
   ilink.py proactive <to> <text> [--key <id>]   # proactive push via cached context_token
@@ -191,11 +192,29 @@ def _http_get_range(url, start=0, timeout=60):
         return status, data, total, complete
 
 
-def download_media_item(item: dict, item_type: int):
-    """Download + AES-ECB decrypt an IMAGE/VOICE/FILE/VIDEO item. Returns saved path or None.
-    Diagnostics go to stderr only: poll's stdout is a machine-readable JSON
-    channel, and any extra line printed there corrupts the whole batch for
-    callers (hook jq / daemon json.loads) — regression-tested."""
+def _sniff_image_ext(data: bytes):
+    """Real format of decrypted image bytes, so a PNG is not saved
+    as .jpg (observed 2026-12-08) and image tools do not mis-handle
+    it. Returns None when the bytes match no known image format."""
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if data[:2] == b"BM":
+        return "bmp"
+    return None
+
+
+def _media_descriptor(item: dict, item_type: int):
+    """The info needed to (re)download one media item, separated from
+    the poll batch: AES key, CDN URL and file name. Local only — it
+    is kept in a 0600 sidecar under the data dir and is never printed
+    to stdout, sent to chat, or committed to git. Returns None when
+    the item carries no usable download info."""
     key = ITEM_KEY.get(item_type)
     if not key:
         return None
@@ -205,31 +224,58 @@ def download_media_item(item: dict, item_type: int):
     if not aes_key_b64:
         aes_hex = sub.get("aeskey")
         if aes_hex:
-            aes_key_b64 = base64.b64encode(bytes.fromhex(aes_hex)).decode("ascii")
+            try:
+                aes_key_b64 = base64.b64encode(
+                    bytes.fromhex(aes_hex)).decode("ascii")
+            except ValueError:
+                return None
     if not aes_key_b64:
-        print(f"MEDIA_ERROR:no aes_key", file=sys.stderr, flush=True)
         return None
-    aes_key = _parse_aes_key(aes_key_b64)
-    full_url = media.get("full_url")
-    eqp = media.get("encrypt_query_param")
-    if full_url:
-        url = full_url
-    elif eqp:
-        from urllib.parse import quote
-        url = f"{CDN_BASE_URL}/download?encrypted_query_param={quote(eqp, safe='')}"
+    desc = {"item_type": item_type, "aes_key": aes_key_b64}
+    if media.get("full_url"):
+        desc["full_url"] = media["full_url"]
+    elif media.get("encrypt_query_param"):
+        desc["encrypt_query_param"] = media["encrypt_query_param"]
     else:
-        print(f"MEDIA_ERROR:no download url", file=sys.stderr, flush=True)
         return None
+    if item_type == 4 and sub.get("file_name"):
+        desc["file_name"] = sub["file_name"]
+    return desc
+
+
+def _download_from_descriptor(desc: dict, attempts=4, timeout=30):
+    """Download + AES-ECB decrypt from a descriptor. Returns
+    (saved_path, None) on success or (None, error_str) on failure.
+    Diagnostics go to stderr only, as before: poll's stdout is a
+    machine-readable JSON channel."""
+    item_type = desc["item_type"]
+    try:
+        aes_key = _parse_aes_key(desc["aes_key"])
+    except Exception as e:
+        print(f"MEDIA_ERROR:bad aes_key {e}", file=sys.stderr, flush=True)
+        return None, f"bad aes_key: {e}"
+    if desc.get("full_url"):
+        url = desc["full_url"]
+    else:
+        from urllib.parse import quote
+        url = (f"{CDN_BASE_URL}/download?encrypted_query_param="
+               f"{quote(desc['encrypt_query_param'], safe='')}")
+    return _download_from_url(url, aes_key, item_type, desc, attempts, timeout)
+
+
+def _download_from_url(url, aes_key, item_type, desc, attempts, timeout):
     ciphertext = b""
     total = None
     last_err = "no attempt"
-    for attempt in range(4):
+    for attempt in range(attempts):
         try:
-            # Optimization: 30s per attempt (was 60s) + 1s-step backoff
-            # (was 2s). A stalled media download used to hold poll for
-            # up to ~4 min, past the hook's 120s cap, delaying every
-            # queued text reply behind one bad image.
-            status, chunk, total, complete = _http_get_range(url, start=len(ciphertext), timeout=30)
+            # Optimization (media-download retry, 2026-12-08): the
+            # attempt count / timeout are parameters. Poll calls
+            # with a short budget (2 x 15s) so one slow image cannot
+            # hold poll past the hook's 120s cap; the worker's
+            # download-media retry uses the full budget (4 x 30s).
+            status, chunk, total, complete = _http_get_range(
+                url, start=len(ciphertext), timeout=timeout)
         except Exception as e:
             last_err = f"{type(e).__name__}:{str(e)[:100]}"
             time.sleep(1 * (attempt + 1))
@@ -240,7 +286,7 @@ def download_media_item(item: dict, item_type: int):
             # any more bytes accumulate.
             print(f"MEDIA_ERROR:too large {total}>{MEDIA_MAX_BYTES}",
                   file=sys.stderr, flush=True)
-            return None
+            return None, f"too large {total}>{MEDIA_MAX_BYTES}"
         if status == 206 and len(ciphertext):
             ciphertext += chunk
         else:
@@ -251,7 +297,7 @@ def download_media_item(item: dict, item_type: int):
             # cannot grow the buffer past the cap.
             print(f"MEDIA_ERROR:too large {len(ciphertext)}>{MEDIA_MAX_BYTES}",
                   file=sys.stderr, flush=True)
-            return None
+            return None, f"too large {len(ciphertext)}>{MEDIA_MAX_BYTES}"
         last_err = "ok" if complete else f"short read {len(ciphertext)}/{total}"
         if total is not None and len(ciphertext) >= total:
             break
@@ -260,14 +306,24 @@ def download_media_item(item: dict, item_type: int):
         time.sleep(1 * (attempt + 1))
     if total is not None and len(ciphertext) < total:
         print(f"MEDIA_ERROR:incomplete after retries {len(ciphertext)}/{total} last={last_err}", file=sys.stderr, flush=True)
-        return None
+        return None, f"incomplete after retries {len(ciphertext)}/{total} last={last_err}"
     if not ciphertext:
         print(f"MEDIA_ERROR:empty download last={last_err}", file=sys.stderr, flush=True)
-        return None
-    plaintext = _aes_ecb_decrypt(ciphertext, aes_key)
+        return None, f"empty download last={last_err}"
+    try:
+        plaintext = _aes_ecb_decrypt(ciphertext, aes_key)
+    except Exception as e:
+        # A truncated/corrupt ciphertext used to raise out of the
+        # download and lose the item; treat it as a failed download
+        # so the retry path (fresh re-download) can still run.
+        print(f"MEDIA_ERROR:decrypt failed {type(e).__name__}",
+              file=sys.stderr, flush=True)
+        return None, f"decrypt failed: {type(e).__name__}"
     ext = {2: "jpg", 3: "silk", 4: "bin", 5: "mp4"}.get(item_type, "bin")
+    if item_type == 2:
+        ext = _sniff_image_ext(plaintext) or ext
     if item_type == 4:
-        fname = sub.get("file_name") or ""
+        fname = desc.get("file_name") or ""
         if "." in fname:
             ext = fname.rsplit(".", 1)[-1][:8]
     os.makedirs(MEDIA_DIR, exist_ok=True)
@@ -275,7 +331,128 @@ def download_media_item(item: dict, item_type: int):
     with open(path, "wb") as f:
         f.write(plaintext)
     os.chmod(path, 0o600)
+    return path, None
+
+
+def download_media_item(item: dict, item_type: int, attempts=4, timeout=30):
+    """Download + AES-ECB decrypt an IMAGE/VOICE/FILE/VIDEO item.
+    Returns saved path or None. Diagnostics go to stderr only: poll's
+    stdout is a machine-readable JSON channel, and any extra line
+    printed there corrupts the whole batch for callers (hook jq /
+    daemon json.loads) — regression-tested."""
+    path, _err, _desc = _download_media_attempt(item, item_type, attempts, timeout)
     return path
+
+
+def _download_media_attempt(item: dict, item_type: int, attempts=4, timeout=30):
+    """Like download_media_item, but also returns the failure reason
+    and the descriptor needed for a later retry: (path, error, desc).
+    `error` and `desc` are None on success; `desc` is None when the
+    item carried no usable download info at all."""
+    try:
+        desc = _media_descriptor(item, item_type)
+    except Exception as e:
+        print(f"MEDIA_ERROR:descriptor {type(e).__name__}",
+              file=sys.stderr, flush=True)
+        return None, f"descriptor: {type(e).__name__}", None
+    if desc is None:
+        print("MEDIA_ERROR:no aes_key or no download url",
+              file=sys.stderr, flush=True)
+        return None, "no aes_key or no download url", None
+    path, err = _download_from_descriptor(desc, attempts, timeout)
+    return path, err, desc
+
+
+# --- deferred media-download retry (2026-12-08) -------------------------
+# A failed poll download used to be unrecoverable: the queue entry
+# carried only media_error="download failed", the CDN/aes info was
+# dropped with the batch, and the only recovery was asking the owner
+# to resend. Poll now saves that info in a 0600 sidecar and the queue
+# entry carries only its retry id; the worker runs download-media
+# (full budget, outside poll) to fetch it later.
+
+MEDIA_DOWNLOAD_DIR = os.path.join(BRIDGE, "media-download")
+MEDIA_RETRY_TTL_SECS = 7 * 24 * 3600
+
+
+def _media_retry_path(retry_id: str):
+    safe = re.sub(r"[^A-Za-z0-9_.\-]", "_", retry_id)
+    if not safe or safe != retry_id or ".." in safe:
+        return None
+    return os.path.join(MEDIA_DOWNLOAD_DIR, f"{safe}.json")
+
+
+def _save_media_retry(retry_id: str, desc: dict):
+    path = _media_retry_path(retry_id)
+    if path is None:
+        return None
+    os.makedirs(MEDIA_DOWNLOAD_DIR, exist_ok=True)
+    # Best-effort prune of stale sidecars so failed retries do not
+    # accumulate: descriptors are single-use and the queue entry that
+    # references them is processed within minutes.
+    now = time.time()
+    for name in os.listdir(MEDIA_DOWNLOAD_DIR):
+        try:
+            p = os.path.join(MEDIA_DOWNLOAD_DIR, name)
+            if now - os.path.getmtime(p) > MEDIA_RETRY_TTL_SECS:
+                os.remove(p)
+        except OSError:
+            pass
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(desc, f)
+    os.chmod(path, 0o600)
+    return retry_id
+
+
+def _load_media_retry(retry_id: str):
+    path = _media_retry_path(retry_id)
+    if path is None or not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        desc = json.load(f)
+    if not isinstance(desc, dict) or desc.get("item_type") not in (2, 3, 4, 5):
+        return None
+    if not desc.get("aes_key"):
+        return None
+    return desc
+
+
+def cmd_download_media(retry_id: str):
+    """Retry a failed poll download outside poll: `ilink.py
+    download-media <media_retry_id>`. Prints the saved path on
+    success (exit 0); on failure prints DOWNLOAD_ERROR:<cause> and
+    exits 1, keeping the sidecar for a later retry. On success the
+    sidecar is deleted. The retry id is the only argument — no key
+    or URL ever appears on the command line."""
+    desc = _load_media_retry(retry_id)
+    if desc is None:
+        print("DOWNLOAD_ERROR:no retry info", flush=True)
+        return 1
+    path, err = _download_from_descriptor(desc, attempts=4, timeout=30)
+    if path:
+        try:
+            os.remove(_media_retry_path(retry_id))
+        except OSError:
+            pass
+        print(path, flush=True)
+        return 0
+    print(f"DOWNLOAD_ERROR:{err or 'download failed'}", flush=True)
+    return 1
+
+
+def _poll_download(item, item_type, retry_id):
+    """Poll's fast-path download: short budget (2 x 15s) so one slow
+    image cannot hold poll past the hook's 120s cap. Returns
+    (path, retry_id, error): on failure the descriptor is saved in
+    a sidecar and the caller queues retry_id, so the worker can
+    retry with the full budget via download-media instead of the
+    message being lost or the owner having to resend."""
+    path, err, desc = _download_media_attempt(
+        item, item_type, attempts=2, timeout=15)
+    if path:
+        return path, None, None
+    saved = _save_media_retry(retry_id, desc) if desc is not None else None
+    return None, saved, (err or "download failed")
 
 
 MEDIA_PRUNE_MAX_AGE_DAYS = 30  # align with QUOTE_CACHE_TTL: a quoted
@@ -1349,7 +1526,7 @@ def cmd_poll():
             # the full text of bot messages it sent.
             parts = []
             kinds = []
-            for item in m.get("item_list") or []:
+            for _idx, item in enumerate(m.get("item_list") or []):
                 t = item.get("type") or 0
                 if t == 1:
                     tx = (item.get("text_item") or {}).get("text", "")
@@ -1398,7 +1575,7 @@ def cmd_poll():
         cache_parts = []
         cache_kinds = []
         cache_media_path = None
-        for item in m.get("item_list") or []:
+        for _idx, item in enumerate(m.get("item_list") or []):
             t = item.get("type") or 0
             kind = ITEM_TYPE_NAMES.get(t, f"unknown_{t}")
             entry = {"from_user_id": from_id, "context_token": ctx, "kind": kind,
@@ -1415,10 +1592,15 @@ def cmd_poll():
                     cache_parts.append(entry["text"])
                     cache_kinds.append("voice")
                 try:
-                    p = download_media_item(item, t)
+                    p, retry_id, err = _poll_download(
+                        item, t, f"{m.get('message_id')}_{_idx}")
                     if p:
                         entry["media_path"] = p
                         cache_media_path = p
+                    else:
+                        entry["media_error"] = err
+                        if retry_id:
+                            entry["media_retry_id"] = retry_id
                 except Exception as e:
                     entry["media_error"] = str(e)[:100]
             elif t in (2, 4, 5):  # IMAGE / FILE / VIDEO
@@ -1427,12 +1609,15 @@ def cmd_poll():
                 cache_parts.append(_quote_media_descriptor(t, item))
                 cache_kinds.append(ITEM_TYPE_NAMES.get(t, "text"))
                 try:
-                    p = download_media_item(item, t)
+                    p, retry_id, err = _poll_download(
+                        item, t, f"{m.get('message_id')}_{_idx}")
                     if p:
                         entry["media_path"] = p
                         cache_media_path = p
                     else:
-                        entry["media_error"] = "download failed"
+                        entry["media_error"] = err
+                        if retry_id:
+                            entry["media_retry_id"] = retry_id
                 except Exception as e:
                     entry["media_error"] = str(e)[:100]
             else:
@@ -3341,6 +3526,10 @@ def main(argv):
         return cmd_bind(secs)
     if cmd == "poll":
         return cmd_poll()
+    if cmd == "download-media":
+        if not _need(argv, 3, "ilink.py download-media <media_retry_id>"):
+            return 2
+        return cmd_download_media(argv[2])
     if cmd == "commit":
         return cmd_commit()
     if cmd == "health":

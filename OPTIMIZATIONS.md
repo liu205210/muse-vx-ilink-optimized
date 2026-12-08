@@ -85,6 +85,37 @@ Covered by `bridge/tests/test_video_fallback.py` (mocked upload:
 video fails with HTTP 500, file fallback succeeds; a direct file
 send makes exactly one attempt).
 
+## 5. Inbound media: deferred download retry (poll no longer blocks on one slow image)
+
+A timetable screenshot sent in WeChat repeatedly failed to
+download: poll downloaded every image synchronously before
+queueing, up to ~130s for one stalled image, past the hook's
+120s cap, so poll was killed, the batch was re-fetched and the
+download restarted from scratch, and the worker only ever saw
+`media_error="download failed"` with no way to retry — the
+download info was dropped with the batch.
+
+- Poll now downloads with a short budget (2 attempts x 15s).
+  On failure it queues the message immediately and saves the
+  download descriptor (AES key + CDN URL) in a 0600 sidecar
+  under the data dir; the queue entry carries only the retry
+  id, never the key or URL in chat-facing text.
+- New command `ilink.py download-media <media_retry_id>` retries
+  with the full budget (4 x 30s) outside poll and prints the
+  saved path; the worker prompt now runs it once for entries
+  with `media_retry_id` and no `media_path` before replying or
+  asking for a text version. The sidecar is deleted on success.
+- Decrypt failures (truncated/corrupt ciphertext) are now a
+  failed download instead of an exception escaping the
+  download, so the retry path can re-fetch fresh bytes.
+- Saved image extensions are sniffed from the decrypted bytes
+  (JPEG/PNG/GIF/WebP/BMP) instead of always `.jpg` — a PNG
+  screenshot was previously saved with a `.jpg` extension.
+
+Covered by `bridge/tests/test_media_download.py` (mocked CDN:
+PNG extension, fast-path failure -> sidecar -> retry success,
+decrypt failure, missing download info, bogus retry id).
+
 ## Verification
 
 ```bash
