@@ -1,0 +1,11 @@
+# Local runtime state — NEVER commit. The bridge stores its WeChat
+# login credential and owner allowlist here at runtime.
+data/
+bridge/data/
+*.bak-*
+__pycache__/
+*.pyc
+venv/
+.venv/
+hooks/state/
+*.log
