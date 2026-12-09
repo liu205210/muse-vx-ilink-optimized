@@ -51,7 +51,10 @@ def main():
         f.write(b"\x00\x00\x00\x18ftypmp42" + b"x" * 100)
     rc = m.cmd_send_media("owner-test", "ctx-test", path, 5,
                           key="video-fallback-test-1")
-    assert rc == 0 and calls == [5, 4], "video must fall back to file once"
+    # HTTP 500 is transient, so the video path is retried up to 3
+    # times under the same client_id before falling back to file.
+    assert rc == 0 and calls == [5, 5, 5, 4], (
+        "video must retry, then fall back to file once")
     calls.clear()
     rc = m.cmd_send_media("owner-test", "ctx-test", path, 4,
                           key="video-fallback-test-2")
