@@ -116,6 +116,31 @@ Covered by `bridge/tests/test_media_download.py` (mocked CDN:
 PNG extension, fast-path failure -> sidecar -> retry success,
 decrypt failure, missing download info, bogus retry id).
 
+## 6. Outbound media: retry transient upload/send failures under the same client_id
+
+A sticker image failed twice with `RemoteDisconnected` at the
+upload step, while the text replies around it succeeded: the
+CDN/server connection closes intermittently, and one attempt
+was not enough.
+
+- `cmd_send_media` now retries a transient upload/send failure
+  (connection closed/reset/timed out, or HTTP 500/502/503/504)
+  up to 3 attempts in total under the same `client_id`, with
+  2s/4s backoff, so the server's client_id dedupe still covers
+  the sent-but-unconfirmed window. A permanent error
+  (missing module, bad file, 4xx) still fails at once, and a
+  video whose transient retries are exhausted still falls back
+  to file once, as in section 4. The retry is in the reply
+  path (`send-image`/`send-video`/`send-file`); the proactive
+  media path is unchanged.
+
+Covered by `bridge/tests/test_media_retry.py` (mocked upload/
+send: transient upload failure, permanent failure, transient
+HTTP 500 on send, video fallback after exhausted retries).
+Verified live 2026-12-09: the sticker's first upload attempt
+failed with `RemoteDisconnected` again and the retry sent it
+successfully (`SEND_OK`).
+
 ## Verification
 
 ```bash

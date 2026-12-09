@@ -2506,6 +2506,32 @@ def _media_item(path, up, media_type, playtime_ms=0):
                                      "len": str(up["rawsize"])}}
 
 
+def _is_transient_media_error(e):
+    """Whether a media upload/send exception is worth retrying under
+    the same client_id: the connection was closed, reset or timed
+    out, or the server answered 5xx. The server's client_id dedupe
+    covers the sent-but-unconfirmed window, so a retry cannot
+    deliver twice. Anything else (bad file, auth, 4xx, missing
+    module) is permanent and must fail at once. `e` is the
+    RuntimeError(f"upload:{cause}") / (f"send:{cause}") wrapper
+    cmd_send_media raises, so inspect its __cause__ chain."""
+    cause = e
+    while getattr(cause, "__cause__", None) is not None:
+        cause = cause.__cause__
+    name = type(cause).__name__
+    if name in ("RemoteDisconnected", "ConnectionResetError",
+                "ConnectionAbortedError", "BrokenPipeError",
+                "TimeoutError", "ConnectionError"):
+        return True
+    if isinstance(cause, urllib.error.HTTPError):
+        return cause.code in (500, 502, 503, 504)
+    if isinstance(cause, urllib.error.URLError):
+        return True
+    return False
+
+
+MEDIA_SEND_MAX_TRIES = 3  # 1 first attempt + 2 transient retries, same client_id
+
 @_keyed_send_locked
 def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, key=None):
     """发送图片/视频/文件（回复模式，需 context_token）。"""
@@ -2567,28 +2593,49 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
     last_failed_resp = None
     attempts = [media_type] + ([4] if media_type == 5 else [])
     for attempt_no, attempt_type in enumerate(attempts, start=1):
-        try:
+        data_resp = None
+        # Transient retry (2026-12-09): a sticker image failed twice
+        # with RemoteDisconnected at the upload step, while the text
+        # replies around it succeeded — the CDN/server connection is
+        # flaky and one attempt is not enough. Retry a transient
+        # upload/send failure up to MEDIA_SEND_MAX_TRIES times under
+        # the SAME client_id (server dedupe covers the
+        # sent-but-unconfirmed window); a permanent error fails at
+        # once and still falls back to file for video, as before.
+        for retry_no in range(1, MEDIA_SEND_MAX_TRIES + 1):
             try:
-                up = _upload_media(to_user_id, data, attempt_type, token)
+                try:
+                    up = _upload_media(to_user_id, data, attempt_type, token)
+                except Exception as e:
+                    raise RuntimeError(f"upload:{e}") from e
+                item = _media_item(path, up, attempt_type, playtime_ms)
+                t0 = time.time()
+                try:
+                    data_resp = _send_item_raw(to_user_id, context_token, item,
+                                               token, client_id=client_id)
+                except Exception as e:
+                    raise RuntimeError(f"send:{e}") from e
             except Exception as e:
-                raise RuntimeError(f"upload:{e}") from e
-            item = _media_item(path, up, attempt_type, playtime_ms)
-            t0 = time.time()
-            try:
-                data_resp = _send_item_raw(to_user_id, context_token, item,
-                                           token, client_id=client_id)
-            except Exception as e:
-                raise RuntimeError(f"send:{e}") from e
-        except Exception as e:
-            last_error = e
-            _audit_send("media", to_user_id, client_id, "exception",
-                        error=f"{type(e.__cause__).__name__ if e.__cause__ else type(e).__name__}:{e}",
-                        attempt=attempt_no)
+                last_error = e
+                _audit_send("media", to_user_id, client_id, "exception",
+                            error=f"{type(e.__cause__).__name__ if e.__cause__ else type(e).__name__}:{e} retry={retry_no}",
+                            attempt=attempt_no)
+                if (retry_no < MEDIA_SEND_MAX_TRIES
+                        and _is_transient_media_error(e)):
+                    print(f"WARNING: media type {attempt_type} transient "
+                          f"failure ({e}); retrying {retry_no + 1}/"
+                          f"{MEDIA_SEND_MAX_TRIES} under the same client_id",
+                          file=sys.stderr, flush=True)
+                    time.sleep(2 * retry_no)
+                    continue
+                break
+            break
+        if data_resp is None:
             if attempt_no < len(attempts):
-                print(f"WARNING: media type {attempt_type} failed ({e}); "
+                print(f"WARNING: media type {attempt_type} failed ({last_error}); "
                       f"falling back to file", file=sys.stderr, flush=True)
                 continue
-            print(f"SEND_ERROR:{e.__cause__ if e.__cause__ else e}")
+            print(f"SEND_ERROR:{last_error.__cause__ if last_error and last_error.__cause__ else last_error}")
             return 1
         outcome = _classify_send_response(data_resp, require_message_id=True)
         _audit_send("media", to_user_id, client_id,
