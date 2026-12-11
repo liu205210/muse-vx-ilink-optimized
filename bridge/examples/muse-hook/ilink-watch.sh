@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # iLink 微信分身：长轮询收消息（hook 版）
-# 每一轮脚本运行 = 一次 getupdates 长轮询（服务端 hold 最多 35s，有消息立刻返回）。
+# 每一轮脚本运行 = 一次 poll --hold 75 调用：getupdates 长轮询
+# （服务端 hold 最多 35s，有消息立刻返回），空轮在调用内连跑，
+# 轮次之间没有调度间隔，网关持续在线。
 # 有新消息 -> 写入 pending 队列并 wake，由 worker agent 生成回复；
 # 无消息/出错 -> silent。
 # poll 是两段式的：ilink.py poll 只拉取、不推进游标不记去重 ID；本脚本把
@@ -224,11 +226,14 @@ elif ! flush_commit_pending; then
   # 旧批次交叠（补交成功后旧批次的游标才推进，届时正常拉新消息）
   silent "commit retry pending, poll skipped"
 else
-  # 长轮询一轮（服务端 hold 住最多 35s）。timeout 120 封顶：poll 本身
+  # 长轮询一轮（poll --hold 75：在一次调用里把空轮询连起来，
+  # 每轮服务端 hold 最多 35s，空轮之间没有 hook 调度间隔，网关
+  # 在微信侧看起来一直在线，不再出现“暂无法连接 OpenClaw”的
+  # 断档；有消息立刻返回处理）。timeout 150 封顶：poll 本身
   # 是纯拉取（不推进游标、不记去重），超时只是本轮无结果、下轮重拉，
   # 但能防止病态媒体批次把队列拖住数十分钟（单实例锁会让后续轮次
   # 安静退出，队列实际停滞）。
-  out=$(timeout 120 python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" poll 2>/dev/null || true)
+  out=$(timeout 150 python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" poll --hold 75 2>/dev/null || true)
 
   if [[ "$out" == TOKEN_STALE* ]]; then
     # -14 退避窗口内：token 可能自愈，不告警、不记 poll 故障，下轮再看

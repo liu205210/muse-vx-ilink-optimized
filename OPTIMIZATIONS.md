@@ -141,6 +141,50 @@ Verified live 2026-12-09: the sticker's first upload attempt
 failed with `RemoteDisconnected` again and the retry sent it
 successfully (`SEND_OK`).
 
+## 7. Connection: continuous poll hold + voice delivered as a file
+
+The WeChat ClawBot client repeatedly showed "暂无法连接
+OpenClaw" even though the bridge was logged in and healthy.
+Cause: the gateway looks connected to WeChat only while a
+`getupdates` long-poll is in flight. Each old poll held at most
+~35s and then ended; the next hook round started only after a
+hook-scheduling + process-startup gap, so the gateway appeared
+offline for a few seconds of every cycle, and a single
+`RemoteDisconnected` (seen ~16 times on 2026-12-11 alone) ended
+a round outright until the next trigger.
+
+- `ilink.py poll [--hold SECS]` (default 75s) now re-runs empty
+  `getupdates` rounds inside one invocation with no gap between
+  them; a round with messages, a poll error, or a token status
+  ends the hold at once and prints exactly what a single round
+  used to print. Intermediate empty rounds are not printed and
+  their cursor is not committed, so the next round re-fetches
+  from the previous cursor and nothing is lost. The hook script
+  calls `poll --hold 75` under a 150s timeout (was 120s).
+- A transient `getupdates` failure (connection closed/reset/
+  timed out, or HTTP 500/502/503/504) is retried up to 3 times
+  inside the round with 1s/2s backoff; a permanent failure
+  still fails the round at once, and code -14 still reports
+  the token status immediately.
+- Voice: the channel silently drops native voice items (the API
+  returns success but the client never shows them, verified live
+  2026-10-22). `send-voice` / `proactive-voice` therefore
+  deliver the audio as a playable FILE under the same
+  idempotency key, with a stderr warning, instead of sending a
+  voice item that vanishes. The native voice item builder is
+  kept only for direct callers that bypass the rewrite.
+
+Covered by `bridge/tests/test_poll_hold_voice.py` (mocked
+getupdates/upload/send: transient fetch retry, permanent fetch
+failure, hold until a message arrives, token-stale ends the
+hold, voice reply and proactive voice both sent as files).
+Verified live 2026-12-11: `health` OK after the patch; the
+gateway hold is observable in the running poll process. No
+guarantee is made about Tencent's server never closing a
+connection — the fix removes the scheduling gaps and retries
+the drops automatically, so recovery is within seconds and
+no message is lost.
+
 ## Verification
 
 ```bash

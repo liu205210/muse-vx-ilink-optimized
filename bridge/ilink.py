@@ -6,7 +6,7 @@ Usage:
   ilink.py status <qrcode>     # poll scan status once (JSON)
   ilink.py login <qrcode>      # poll until confirmed (up to 300s), save token
   ilink.py bind [seconds]      # one 10-min owner-binding window (first sender wins + welcome)
-  ilink.py poll                # fetch new messages since cursor (JSON; two-phase: see commit)
+  ilink.py poll [--hold SECS]     # fetch new messages since cursor (JSON; two-phase: see commit). Holds the gateway connection up to SECS (default 75) across empty getupdates rounds so WeChat does not see the gateway go offline between rounds; transient getupdates failures are retried inside the hold.
   ilink.py download-media <media_retry_id>  # retry a failed poll media download (full budget, prints saved path)
   ilink.py commit              # commit a poll round (commit block via stdin): cursor + seen ids
   ilink.py send <to> <ctx> <text> [--key <id>]  # send text reply (use - for stdin)
@@ -15,7 +15,7 @@ Usage:
   ilink.py send-image <to> <ctx> <path> [--key <id>]   # reply with an image
   ilink.py send-file <to> <ctx> <path> [--key <id>]    # reply with a file
   ilink.py send-video <to> <ctx> <path> [--key <id>]   # reply with a video
-  ilink.py send-voice <to> <ctx> <path> <playtime_ms>   # voice msg (SILK@24k; NOTE: channel silently drops outbound voice)
+  ilink.py send-voice <to> <ctx> <path> <playtime_ms>   # voice reply: the audio is delivered as a playable FILE (the channel silently drops native voice items; see _media_item)
   ilink.py proactive-image <to> <path>    # proactive image via cached ctx
   ilink.py proactive-file <to> <path>     # proactive file via cached ctx
   ilink.py health [--offline]  # self-check: auth, queue, last poll (exit 0 ok / 1 warn / 2 bad)
@@ -26,7 +26,7 @@ Usage:
   ilink.py stats  # offline snapshot: today's exchanges/sends, ledger, quote cache, media, session, queue (exit 0)
   ilink.py preflight  # pre-login env check: Python, cryptography, network, writable dirs (exit 0 ok / 1 fail)
   ilink.py proactive-video <to> <path>    # proactive video via cached ctx
-  ilink.py proactive-voice <to> <path> <playtime_ms>   # proactive voice (dropped by channel, see send-voice)
+  ilink.py proactive-voice <to> <path> <playtime_ms>   # proactive voice: audio delivered as a playable file, as send-voice
 
   --key <id> is an idempotency key (e.g. the batch's first message_id):
   a second invocation with the same key prints SEND_ALREADY_SENT and
@@ -272,7 +272,7 @@ def _download_from_url(url, aes_key, item_type, desc, attempts, timeout):
             # Optimization (media-download retry, 2026-12-08): the
             # attempt count / timeout are parameters. Poll calls
             # with a short budget (2 x 15s) so one slow image cannot
-            # hold poll past the hook's 120s cap; the worker's
+            # hold poll past the hook's 150s cap; the worker's
             # download-media retry uses the full budget (4 x 30s).
             status, chunk, total, complete = _http_get_range(
                 url, start=len(ciphertext), timeout=timeout)
@@ -442,7 +442,7 @@ def cmd_download_media(retry_id: str):
 
 def _poll_download(item, item_type, retry_id):
     """Poll's fast-path download: short budget (2 x 15s) so one slow
-    image cannot hold poll past the hook's 120s cap. Returns
+    image cannot hold poll past the hook's 150s cap. Returns
     (path, retry_id, error): on failure the descriptor is saved in
     a sidecar and the caller queues retry_id, so the worker can
     retry with the full budget via download-media instead of the
@@ -1489,22 +1489,68 @@ def _report_token_status():
     return 2
 
 
-def cmd_poll():
+POLL_HOLD_SECS = 75  # default hold for one `poll` invocation: keep
+# a getupdates request in flight across empty rounds so the gateway
+# looks continuously connected to WeChat (2026-12-11: the ClawBot
+# client showed "暂无法连接 OpenClaw" in the gaps between the old
+# single 35s rounds). A round that returns messages ends the hold at
+# once; the hook's timeout caps the total.
+POLL_FETCH_MAX_TRIES = 3  # transient getupdates failures are
+# retried inside one round, as transient media sends already are.
+
+
+def _is_transient_poll_error(e):
+    """Whether a getupdates failure is worth retrying at once: the
+    server closed/reset the connection, timed out, or answered 5xx.
+    Anything else (auth, 4xx, bad payload) fails the round at once."""
+    cause = e
+    while getattr(cause, "__cause__", None) is not None:
+        cause = cause.__cause__
+    name = type(cause).__name__
+    if name in ("RemoteDisconnected", "ConnectionResetError",
+                "ConnectionAbortedError", "BrokenPipeError",
+                "TimeoutError", "ConnectionError"):
+        return True
+    if isinstance(cause, urllib.error.HTTPError):
+        return cause.code in (500, 502, 503, 504)
+    if isinstance(cause, urllib.error.URLError):
+        return True
+    return False
+
+
+def _poll_round():
+    """One getupdates round. Returns (payload, has_msgs, exit_code):
+    payload is the stdout text cmd_poll prints for this outcome
+    (poll JSON, or a POLL_ERROR / token marker). Transient fetch
+    failures are retried inside the round instead of ending it."""
     s = load_session()
     token = s.get("bot_token")
     if not token:
-        print("NO_TOKEN")
-        return 1
+        return "NO_TOKEN", False, 1
     buf = s.get("cursor", "")
-    try:
-        data = api("POST", "ilink/bot/getupdates",
-                   {"get_updates_buf": buf, "base_info": {"channel_version": CHANNEL_VERSION}},
-                   token=token, timeout=40)
-    except Exception as e:
-        print(f"POLL_ERROR:{e}")
-        return 1
+    data = None
+    for fetch_try in range(1, POLL_FETCH_MAX_TRIES + 1):
+        try:
+            data = api("POST", "ilink/bot/getupdates",
+                       {"get_updates_buf": buf, "base_info": {"channel_version": CHANNEL_VERSION}},
+                       token=token, timeout=40)
+            break
+        except Exception as e:
+            if (fetch_try < POLL_FETCH_MAX_TRIES
+                    and _is_transient_poll_error(e)):
+                print(f"WARNING: getupdates transient failure ({e}); "
+                      f"retrying {fetch_try + 1}/{POLL_FETCH_MAX_TRIES}",
+                      file=sys.stderr, flush=True)
+                time.sleep(fetch_try)
+                continue
+            return f"POLL_ERROR:{e}", False, 1
     if data.get("code") == -14:
-        return _report_token_status()
+        # _report_token_status prints its marker; capture it so the
+        # caller owns all stdout, as before.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = _report_token_status()
+        return out.getvalue().strip(), False, code
     if data.get("code", 0) == 0:
         _clear_token_stale()
     new_buf = data.get("get_updates_buf") or buf
@@ -1675,12 +1721,34 @@ def cmd_poll():
     # then submits the commit block below via `ilink.py commit`. A crash
     # before that simply re-fetches the same batch next poll — messages
     # may duplicate, but they are never lost.
-    print(json.dumps({"msgs": msgs,
+    return (json.dumps({"msgs": msgs,
                       "filtered": {"dropped": len(filtered_senders),
                                    "senders": sorted(set(filtered_senders))},
                       "commit": {"cursor": new_buf, "ids": new_ids}},
-                     ensure_ascii=False))
-    return 0
+                     ensure_ascii=False), bool(msgs), 0)
+
+
+def cmd_poll(hold_secs=POLL_HOLD_SECS):
+    """Fetch new messages, holding the gateway connection open for up
+    to hold_secs across empty getupdates rounds. The server holds
+    each round up to ~35s; without the hold, every round ended with
+    a hook-scheduling + startup gap in which WeChat saw the gateway
+    offline ("暂无法连接 OpenClaw"). Empty rounds are re-run inside
+    this invocation with no gap between them; a round with messages,
+    a poll error, or a token status ends the hold at once and its
+    output is printed exactly as a single round used to print it.
+    Intermediate empty rounds are not printed: their cursor is not
+    committed, so the next round re-fetches from the previous
+    cursor and nothing is lost."""
+    deadline = time.time() + max(0, hold_secs)
+    while True:
+        payload, has_msgs, code = _poll_round()
+        if code != 0 or has_msgs:
+            print(payload)
+            return code
+        if time.time() >= deadline:
+            print(payload)
+            return 0
 
 
 def cmd_commit():
@@ -2486,11 +2554,15 @@ def _media_item(path, up, media_type, playtime_ms=0):
     if media_type == 2:  # IMAGE
         return {"type": 2, "image_item": {"media": up["media"],
                                           "mid_size": up["cipher_size"]}}
-    if media_type == 3:  # VOICE (experimental): audio must be SILK@24kHz
-        # NOTE: the iLink channel silently drops outbound voice items —
-        # the API returns success but the client never shows them
-        # (verified live 2026-10-22; other SDKs document the same).
-        # Kept for completeness; send audio as FILE (wav) instead.
+    if media_type == 3:  # VOICE (legacy branch, unreachable via the
+        # CLI): audio must be SILK@24kHz. NOTE: the iLink channel
+        # silently drops outbound voice items — the API returns
+        # success but the client never shows them (verified live
+        # 2026-10-22; other SDKs document the same). cmd_send_media /
+        # cmd_proactive_media therefore rewrite type 3 to FILE before
+        # uploading, so a voice reply is delivered as a playable
+        # audio file instead of vanishing. This branch is kept only
+        # for direct callers that bypass that rewrite.
         return {"type": 3, "voice_item": {"media": up["media"],
                                           "encode_type": 6,
                                           "bits_per_sample": 16,
@@ -2540,6 +2612,16 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
     if not token:
         print("NO_TOKEN")
         return 1
+    if media_type == 3:
+        # Native voice items are silently dropped by the channel
+        # (the API returns success, the client never shows them),
+        # so a voice reply must go out as a playable audio file.
+        # Rewriting here, before the ledger/client_id handling,
+        # keeps the file send under the same idempotency key.
+        print("WARNING: native voice items are dropped by the iLink "
+              "channel; sending audio as a playable file instead",
+              file=sys.stderr, flush=True)
+        media_type = 4
     if key:
         try:
             client_id, already_sent = _resolve_send_intent(key)
@@ -2692,6 +2774,14 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
     if not token:
         print("NO_TOKEN")
         return 1
+    if media_type == 3:
+        # As in cmd_send_media: native voice items are silently
+        # dropped by the channel, so deliver the audio as a
+        # playable file under the same idempotency key.
+        print("WARNING: native voice items are dropped by the iLink "
+              "channel; sending audio as a playable file instead",
+              file=sys.stderr, flush=True)
+        media_type = 4
     if key:
         try:
             client_id, already_sent = _resolve_send_intent(key)
@@ -3572,7 +3662,21 @@ def main(argv):
             secs = BIND_DEFAULT_SECONDS
         return cmd_bind(secs)
     if cmd == "poll":
-        return cmd_poll()
+        hold = POLL_HOLD_SECS
+        for arg in argv[2:]:
+            if arg.startswith("--hold="):
+                try:
+                    hold = int(arg.split("=", 1)[1])
+                except ValueError:
+                    hold = POLL_HOLD_SECS
+            elif arg == "--hold":
+                idx = argv.index(arg)
+                if idx + 1 < len(argv):
+                    try:
+                        hold = int(argv[idx + 1])
+                    except ValueError:
+                        hold = POLL_HOLD_SECS
+        return cmd_poll(hold_secs=hold)
     if cmd == "download-media":
         if not _need(argv, 3, "ilink.py download-media <media_retry_id>"):
             return 2
